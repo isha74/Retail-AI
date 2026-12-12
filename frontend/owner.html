@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Retail AI — Tenant Owner Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <a href="/" class="brand">
+        <div class="brand-badge">RA</div>
+        <h1 id="ownerTitle">Retail AI • Owner Dashboard</h1>
+      </a>
+      <nav class="nav-links" style="align-items: center;">
+        <span id="ownerBadge" class="status-pill">Checking session...</span>
+        <a href="/shop" class="nav-link">Shop Form</a>
+        <button id="logoutBtn" type="button" class="nav-link" style="cursor: pointer;">Logout</button>
+      </nav>
+    </header>
+
+    <div id="accessDeniedCard" class="card" style="display: none;">
+      <h2>Owner Access Only</h2>
+      <p style="color: var(--muted); margin: 10px 0 18px;">
+        Your account is a Branch Staff user. Staff can submit daily reports on the Shop Form, while only the Tenant Admin (Owner) can view franchise-wide analytics and chat with Retail AI.
+      </p>
+      <a href="/shop" class="nav-link active" style="display: inline-block;">Go to Shop Form →</a>
+    </div>
+
+    <div id="ownerContent" style="display: none;">
+      <div class="grid-4">
+        <div class="kpi-card">
+          <div class="kpi-label">Total Cash</div>
+          <div class="kpi-value" id="kpiCash">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Total Online</div>
+          <div class="kpi-value" id="kpiOnline">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Combined Revenue</div>
+          <div class="kpi-value" id="kpiTotal">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Cities / Branches</div>
+          <div class="kpi-value" id="kpiBranches">—</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px;">
+          <div>
+            <h2 id="chatHeading">Ask Retail AI About Your Franchise</h2>
+            <p style="color: var(--muted); font-size: 14px;">
+              Strictly scoped to your Tenant's cities and branches in PostgreSQL / Sheet data.
+            </p>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+            <span id="engineBadge" class="status-pill">Loading...</span>
+            <button id="exportBtn" class="btn btn-secondary" type="button" style="padding: 8px 12px; font-size: 13px;">
+              ⬇ Export Excel
+            </button>
+            <button id="refreshBtn" class="btn btn-secondary" type="button" style="padding: 8px 12px; font-size: 13px;">
+              ↻ Refresh Data
+            </button>
+          </div>
+        </div>
+
+        <div class="quick-chips">
+          <button type="button" class="chip" data-q="Nagpur cash collection?">
+            Nagpur cash collection?
+          </button>
+          <button type="button" class="chip" data-q="Compare all branches in Nagpur">
+            Compare Nagpur branches
+          </button>
+          <button type="button" class="chip" data-q="Compare cities by total collection">
+            Compare cities
+          </button>
+          <button type="button" class="chip" data-q="What is Pune online collection?">
+            Pune online collection
+          </button>
+          <button type="button" class="chip" data-q="Show customer feedback across branches">
+            Customer feedback
+          </button>
+        </div>
+
+        <div class="chat-shell">
+          <div class="chat-messages" id="chatMessages">
+            <div class="msg bot">
+              Hello! I'm your Tenant Owner AI Assistant. Ask me about any city (like Nagpur's branches), specific outlets, or overall franchise totals.
+            </div>
+          </div>
+          <form class="chat-input-row" id="chatForm">
+            <input
+              id="questionInput"
+              placeholder="Ask e.g. How much cash collection did Nagpur branches make?"
+              autocomplete="off"
+              required
+            />
+            <button type="submit" id="askBtn" class="btn">Ask</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 20px;">
+        <h3>Recent Sheet Entries (Your Tenant)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>City</th>
+                <th>Branch Name</th>
+                <th>Code</th>
+                <th>Cash (₹)</th>
+                <th>Online (₹)</th>
+                <th>Employees</th>
+                <th>Feedback</th>
+                <th>Submitted By</th>
+              </tr>
+            </thead>
+            <tbody id="recentTableBody">
+              <tr><td colspan="9" style="color: var(--muted);">Loading...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const API_BASE = window.location.origin;
+    const token = localStorage.getItem("retail_ai_token");
+    if (!token) {
+      window.location.href = "/";
+    }
+
+    const authHeaders = {
+      "Content-Type": "application/json",
+      Authorization: `Token ${token}`,
+    };
+
+    const chatMessages = document.getElementById("chatMessages");
+    const questionInput = document.getElementById("questionInput");
+    const askBtn = document.getElementById("askBtn");
+
+    function escapeHtml(text) {
+      return text
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function formatBasicMarkdown(text) {
+      return escapeHtml(text).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+    }
+
+    function addMessage(role, text, metaText = "") {
+      const div = document.createElement("div");
+      div.className = `msg ${role}`;
+      div.innerHTML = role === "bot" ? formatBasicMarkdown(text) : escapeHtml(text);
+      if (metaText) {
+        const meta = document.createElement("div");
+        meta.className = "msg-meta";
+        meta.textContent = metaText;
+        div.appendChild(meta);
+      }
+      chatMessages.appendChild(div);
+      chatMessages.scrollTop = chatMessages.scrollHeight;
+    }
+
+    async function initOwnerPage() {
+      const meRes = await fetch(`${API_BASE}/api/auth/me/`, { headers: authHeaders });
+      if (!meRes.ok) {
+        localStorage.removeItem("retail_ai_token");
+        window.location.href = "/";
+        return;
+      }
+      const user = await meRes.json();
+      const tenantName = user.tenant ? user.tenant.name : "All Tenants";
+      document.getElementById("ownerBadge").textContent = `${user.username} (${user.role})`;
+
+      if (user.role !== "owner" && !user.is_superuser) {
+        document.getElementById("accessDeniedCard").style.display = "block";
+        return;
+      }
+
+      document.getElementById("ownerTitle").textContent = `${tenantName} • Owner Dashboard`;
+      document.getElementById("chatHeading").textContent = `Ask Retail AI About ${tenantName}`;
+      document.getElementById("ownerContent").style.display = "block";
+      loadHealthAndSummary();
+    }
+
+    async function loadHealthAndSummary() {
+      const health = await fetch(`${API_BASE}/api/health/`).then((r) => r.json()).catch(() => null);
+      if (health) {
+        const aiText = health.gemini_configured ? "Gemini AI" : "Local Analytics AI";
+        document.getElementById("engineBadge").textContent = `${health.storage_backend} • ${aiText}`;
+      }
+
+      const res = await fetch(`${API_BASE}/api/summary/`, { headers: authHeaders });
+      if (!res.ok) return;
+      const data = await res.json();
+      const o = data.overall;
+      document.getElementById("kpiCash").textContent = o.total_cash_formatted;
+      document.getElementById("kpiOnline").textContent = o.total_online_formatted;
+      document.getElementById("kpiTotal").textContent = o.total_collection_formatted;
+      document.getElementById("kpiBranches").textContent = `${o.city_count || 0} / ${o.branch_count || 0}`;
+
+      const tbody = document.getElementById("recentTableBody");
+      tbody.innerHTML = "";
+      if (!data.recent_entries.length) {
+        tbody.innerHTML = `<tr><td colspan="9" style="color: var(--muted);">No entries yet.</td></tr>`;
+        return;
+      }
+      data.recent_entries.forEach((row) => {
+        const tr = document.createElement("tr");
+        [
+          row["Date"],
+          row["City"],
+          row["Branch Name"],
+          row["Branch Code"],
+          row["Cash Collection (₹)"],
+          row["Online Collection (₹)"],
+          row["Number of Employees"],
+          row["Customer Feedback"] || "-",
+          row["Submitted By"] || "-",
+        ].forEach((val) => {
+          const td = document.createElement("td");
+          td.textContent = val;
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+    }
+
+    async function askQuestion(question) {
+      const q = question.trim();
+      if (!q) return;
+
+      addMessage("user", q);
+      questionInput.value = "";
+      askBtn.disabled = true;
+      askBtn.textContent = "Thinking...";
+
+      try {
+        const res = await fetch(`${API_BASE}/api/chat/`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ question: q }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "Failed to get answer");
+        }
+        addMessage(
+          "bot",
+          data.answer,
+          `Tenant: ${data.tenant} (${data.row_count} rows) • Engine: ${data.engine}`
+        );
+      } catch (err) {
+        addMessage("bot", `Error: ${err.message}`);
+      } finally {
+        askBtn.disabled = false;
+        askBtn.textContent = "Ask";
+      }
+    }
+
+    document.getElementById("chatForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      askQuestion(questionInput.value);
+    });
+
+    document.querySelectorAll(".chip").forEach((chip) => {
+      chip.addEventListener("click", () => askQuestion(chip.dataset.q));
+    });
+
+    document.getElementById("refreshBtn").addEventListener("click", loadHealthAndSummary);
+
+    document.getElementById("exportBtn").addEventListener("click", async () => {
+      const res = await fetch(`${API_BASE}/api/export/excel/`, { headers: authHeaders });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "RetailAI_Data.xlsx";
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    document.getElementById("logoutBtn").addEventListener("click", async () => {
+      await fetch(`${API_BASE}/api/auth/logout/`, { method: "POST", headers: authHeaders }).catch(() => {});
+      localStorage.removeItem("retail_ai_token");
+      localStorage.removeItem("retail_ai_user");
+      window.location.href = "/";
+    });
+
+    initOwnerPage();
+  </script>
+</body>
+</html>

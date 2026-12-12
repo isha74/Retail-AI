@@ -1,0 +1,24 @@
+# Python & Virtualenv
+myenv/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Django database
+backend/db.sqlite3
+db.sqlite3
+
+# Secrets & Credentials
+.env
+backend/.env
+backend/credentials.json
+credentials.json
+
+# Local runtime data
+backend/data/*.xlsx
+backend/data/*.csv
+
+# OS
+.DS_Store
