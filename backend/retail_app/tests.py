@@ -3,6 +3,7 @@
 import tempfile
 from pathlib import Path
 
+from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from rest_framework import status
 from rest_framework.test import APIClient
@@ -133,17 +134,126 @@ class MultiTenantRBACTests(TestCase):
             )
             self.assertIn("₹55,000", chat_after.data["answer"])
 
-    def test_owner_branch_creation_cross_tenant_block_and_export(self):
-        dominos_token, _ = self._login("dominos_owner", "Owner@123")
+    def test_superadmin_only_registration_cross_tenant_block_and_export(self):
+        User = get_user_model()
+        User.objects.create_superuser("super_admin", "sa@example.com", "SuperPass@123")
 
-        new_branch = self.client.post(
-            "/api/branches/",
-            {"city": "Nagpur", "name": "Wardha Road", "branch_code": "NGP-06"},
+        dominos_token, _ = self._login("dominos_owner", "Owner@123")
+        staff_token, _ = self._login("nagpur_staff", "Staff@123")
+
+        # Non-superusers (Owner, Staff, Anonymous) CANNOT register franchises, shops, or users
+        for bad_headers in (
+            {},
+            {"HTTP_AUTHORIZATION": f"Token {dominos_token}"},
+            {"HTTP_AUTHORIZATION": f"Token {staff_token}"},
+        ):
+            self.assertIn(
+                self.client.post(
+                    "/api/superadmin/tenants/",
+                    {
+                        "tenant_name": "Rogue Brand",
+                        "admin_username": "rogue_owner",
+                        "admin_password": "Password@123",
+                    },
+                    format="json",
+                    **bad_headers,
+                ).status_code,
+                (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN),
+            )
+            self.assertIn(
+                self.client.post(
+                    "/api/branches/",
+                    {"city": "Nagpur", "name": "Wardha Road", "branch_code": "NGP-06"},
+                    format="json",
+                    **bad_headers,
+                ).status_code,
+                (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN),
+            )
+
+        # Superadmin registers a new Franchise (KFC) + its Owner + initial shops
+        sa_token, sa_user = self._login("super_admin", "SuperPass@123")
+        self.assertTrue(sa_user["is_superuser"])
+
+        reg_resp = self.client.post(
+            "/api/superadmin/tenants/",
+            {
+                "tenant_name": "KFC",
+                "admin_username": "kfc_owner",
+                "admin_password": "KfcOwner@123",
+                "admin_email": "owner@kfc.demo",
+                "branches": [
+                    {"city": "Nagpur", "name": "Dharampeth", "branch_code": "KFC-NGP-01"},
+                ],
+            },
             format="json",
-            HTTP_AUTHORIZATION=f"Token {dominos_token}",
+            HTTP_AUTHORIZATION=f"Token {sa_token}",
         )
-        self.assertEqual(new_branch.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(new_branch.data["tenant_name"], "Domino's")
+        self.assertEqual(reg_resp.status_code, status.HTTP_201_CREATED)
+        kfc_id = reg_resp.data["tenant"]["id"]
+
+        # Superadmin adds another shop + staff login to KFC
+        shop_resp = self.client.post(
+            "/api/superadmin/branches/",
+            {
+                "tenant_id": kfc_id,
+                "city": "Pune",
+                "name": "FC Road",
+                "branch_code": "KFC-PUN-01",
+                "staff_username": "kfc_pune_staff",
+                "staff_password": "KfcStaff@123",
+            },
+            format="json",
+            HTTP_AUTHORIZATION=f"Token {sa_token}",
+        )
+        self.assertEqual(shop_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(shop_resp.data["staff_user"]["username"], "kfc_pune_staff")
+        kfc_branch_id = shop_resp.data["branch"]["id"]
+
+        # Superadmin creates an extra staff user and /superadmin page loads
+        self.assertEqual(self.client.get("/superadmin").status_code, 200)
+        extra_user = self.client.post(
+            "/api/superadmin/users/",
+            {
+                "tenant_id": kfc_id,
+                "role": "staff",
+                "branch_id": kfc_branch_id,
+                "username": "kfc_pune_staff2",
+                "password": "KfcStaff@123",
+            },
+            format="json",
+            HTTP_AUTHORIZATION=f"Token {sa_token}",
+        )
+        self.assertEqual(extra_user.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(extra_user.data["user"]["role"], "staff")
+
+        # Newly created KFC staff submits data & KFC owner chats on only KFC data
+        kfc_staff_token, _ = self._login("kfc_pune_staff", "KfcStaff@123")
+        with override_settings(DATA_MODE="local_excel", LOCAL_EXCEL_PATH=self.excel_path):
+            kfc_submit = self.client.post(
+                "/api/submit/",
+                {
+                    "cash_collection": 7700,
+                    "online_collection": 12300,
+                    "num_employees": 14,
+                    "customer_feedback": "Crispy chicken",
+                },
+                format="json",
+                HTTP_AUTHORIZATION=f"Token {kfc_staff_token}",
+            )
+            self.assertEqual(kfc_submit.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(kfc_submit.data["record"]["Tenant"], "KFC")
+
+        kfc_owner_token, _ = self._login("kfc_owner", "KfcOwner@123")
+        with override_settings(GEMINI_API_KEY=""):
+            kfc_chat = self.client.post(
+                "/api/chat/",
+                {"question": "Pune cash collection?"},
+                format="json",
+                HTTP_AUTHORIZATION=f"Token {kfc_owner_token}",
+            )
+            self.assertEqual(kfc_chat.status_code, status.HTTP_200_OK)
+            self.assertIn("₹7,700", kfc_chat.data["answer"])
+            self.assertEqual(kfc_chat.data["row_count"], 1)
 
         # Cross-tenant entry lookup must return 404 for Domino's owner
         burger_tenant = Tenant.objects.get(code="burgerhub")

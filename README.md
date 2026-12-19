@@ -31,9 +31,11 @@ python backend/manage.py runserver
 
 Open `http://127.0.0.1:8000/` to sign in.
 
-## Postman Auth Flow
+## Postman Auth Flow & Full API Docs
 
-1. `POST http://127.0.0.1:8000/api/auth/login/` with `{"username": "dominos_owner", "password": "Owner@123"}`
+See **[API_DOCS.md](./API_DOCS.md)** for the full endpoint sequence, headers, required vs. optional payload fields, and sample responses.
+
+1. `POST http://127.0.0.1:8000/api/auth/login/` with `{"username": "...", "password": "..."}`
 2. Pass `Authorization: Token <token>` on:
    - `GET /api/auth/me/`
    - `POST /api/chat/` (`{"question": "Nagpur cash collection?"}`)

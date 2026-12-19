@@ -38,3 +38,13 @@ class IsTenantOwner(BasePermission):
             return True
         profile = get_profile(user)
         return profile is not None and profile.role == UserProfile.ROLE_OWNER
+
+
+class IsSuperAdmin(BasePermission):
+    """Allow only Django Superusers to register franchises, shops, and admin/staff users."""
+
+    message = "Only the Superadmin can register franchises, shops, or admin accounts."
+
+    def has_permission(self, request, view):
+        user = request.user
+        return bool(user and user.is_authenticated and user.is_superuser)

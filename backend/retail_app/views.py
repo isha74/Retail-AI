@@ -1,6 +1,8 @@
 """Role-based multi-tenant DRF views and frontend page views for retail_app."""
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import render
 from rest_framework import generics, status
@@ -11,13 +13,16 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from retail_app.models import Branch, BranchEntry, Tenant, UserProfile
-from retail_app.permissions import IsTenantMember, IsTenantOwner, get_profile
+from retail_app.permissions import IsSuperAdmin, IsTenantMember, IsTenantOwner, get_profile
 from retail_app.serializers import (
     BranchEntrySerializer,
     BranchSerializer,
     ChatRequestSerializer,
     LoginSerializer,
     ShopSubmitSerializer,
+    SuperadminCreateBranchSerializer,
+    SuperadminCreateUserSerializer,
+    SuperadminRegisterFranchiseSerializer,
     serialize_user_context,
 )
 from retail_app.services import analytics, chatbot, sheet_sync
@@ -85,13 +90,13 @@ class LogoutAPIView(APIView):
 
 
 class BranchListCreateAPIView(generics.ListCreateAPIView):
-    """List branches visible to the caller, or let Tenant Owner create a branch."""
+    """List tenant branches for members; only Superadmin can register new shops."""
 
     serializer_class = BranchSerializer
 
     def get_permissions(self):
         if self.request.method == "POST":
-            return [IsTenantOwner()]
+            return [IsSuperAdmin()]
         return [IsTenantMember()]
 
     def get_queryset(self):
@@ -102,13 +107,18 @@ class BranchListCreateAPIView(generics.ListCreateAPIView):
                 return Branch.objects.filter(id=profile.branch_id)
             return Branch.objects.filter(tenant=profile.tenant)
         if user.is_superuser:
-            return Branch.objects.select_related("tenant").all()
+            qs = Branch.objects.select_related("tenant").all()
+            tenant_id = self.request.query_params.get("tenant_id")
+            if tenant_id:
+                qs = qs.filter(tenant_id=tenant_id)
+            return qs
         return Branch.objects.none()
 
     def perform_create(self, serializer):
-        tenant = _resolve_tenant_for_owner(self.request)
+        tenant_id = self.request.data.get("tenant_id") or self.request.data.get("tenant")
+        tenant = Tenant.objects.filter(id=tenant_id).first() if tenant_id else None
         if tenant is None:
-            raise ValidationError({"tenant_id": "Superusers must provide tenant_id or attach a profile."})
+            raise ValidationError({"tenant_id": "Superadmin must provide a valid tenant_id."})
         serializer.save(tenant=tenant)
 
 
@@ -284,6 +294,217 @@ class ExportExcelAPIView(APIView):
         return response
 
 
+class SuperadminTenantListCreateAPIView(APIView):
+    """Superadmin-only: list franchises or register a new Franchise + Tenant Admin + optional Shops."""
+
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+        tenants = Tenant.objects.prefetch_related("branches", "members__user", "entries").all()
+        payload = []
+        for tenant in tenants:
+            owners = [
+                m.user.username
+                for m in tenant.members.all()
+                if m.role == UserProfile.ROLE_OWNER
+            ]
+            payload.append(
+                {
+                    "id": tenant.id,
+                    "name": tenant.name,
+                    "code": tenant.code,
+                    "owners": owners,
+                    "branch_count": tenant.branches.count(),
+                    "entry_count": tenant.entries.count(),
+                    "branches": [
+                        {
+                            "id": b.id,
+                            "city": b.city,
+                            "name": b.name,
+                            "branch_code": b.branch_code,
+                        }
+                        for b in tenant.branches.all()
+                    ],
+                }
+            )
+        return Response(payload)
+
+    def post(self, request):
+        serializer = SuperadminRegisterFranchiseSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        User = get_user_model()
+
+        with transaction.atomic():
+            tenant = Tenant.objects.create(
+                name=data["tenant_name"],
+                code=data["tenant_code"],
+            )
+            admin_user = User.objects.create_user(
+                username=data["admin_username"],
+                email=data.get("admin_email", ""),
+                password=data["admin_password"],
+            )
+            UserProfile.objects.create(
+                user=admin_user,
+                tenant=tenant,
+                role=UserProfile.ROLE_OWNER,
+            )
+            created_branches = [
+                Branch.objects.create(
+                    tenant=tenant,
+                    city=b["city"],
+                    name=b["name"],
+                    branch_code=b["branch_code"],
+                )
+                for b in data.get("branches", [])
+            ]
+
+        return Response(
+            {
+                "status": "registered",
+                "tenant": {"id": tenant.id, "name": tenant.name, "code": tenant.code},
+                "admin_user": {
+                    "id": admin_user.id,
+                    "username": admin_user.username,
+                    "email": admin_user.email,
+                    "role": UserProfile.ROLE_OWNER,
+                },
+                "branches": [
+                    {
+                        "id": b.id,
+                        "city": b.city,
+                        "name": b.name,
+                        "branch_code": b.branch_code,
+                    }
+                    for b in created_branches
+                ],
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class SuperadminBranchListCreateAPIView(APIView):
+    """Superadmin-only: list shops or register a shop (+ optional staff login) for a franchise."""
+
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+        qs = Branch.objects.select_related("tenant").prefetch_related("staff_members__user").all()
+        tenant_id = request.query_params.get("tenant_id")
+        if tenant_id:
+            qs = qs.filter(tenant_id=tenant_id)
+        return Response(
+            [
+                {
+                    "id": b.id,
+                    "tenant_id": b.tenant.id,
+                    "tenant_name": b.tenant.name,
+                    "city": b.city,
+                    "name": b.name,
+                    "branch_code": b.branch_code,
+                    "staff_usernames": [m.user.username for m in b.staff_members.all()],
+                }
+                for b in qs
+            ]
+        )
+
+    def post(self, request):
+        serializer = SuperadminCreateBranchSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        User = get_user_model()
+
+        with transaction.atomic():
+            branch = Branch.objects.create(
+                tenant=data["tenant"],
+                city=data["city"],
+                name=data["name"],
+                branch_code=data["branch_code"],
+            )
+            staff_user = None
+            staff_username = data.get("staff_username", "").strip()
+            if staff_username:
+                staff_user = User.objects.create_user(
+                    username=staff_username,
+                    email=data.get("staff_email", ""),
+                    password=data["staff_password"],
+                )
+                UserProfile.objects.create(
+                    user=staff_user,
+                    tenant=data["tenant"],
+                    role=UserProfile.ROLE_STAFF,
+                    branch=branch,
+                )
+
+        return Response(
+            {
+                "status": "created",
+                "branch": {
+                    "id": branch.id,
+                    "tenant_id": data["tenant"].id,
+                    "tenant_name": data["tenant"].name,
+                    "city": branch.city,
+                    "name": branch.name,
+                    "branch_code": branch.branch_code,
+                },
+                "staff_user": (
+                    {
+                        "id": staff_user.id,
+                        "username": staff_user.username,
+                        "role": UserProfile.ROLE_STAFF,
+                    }
+                    if staff_user
+                    else None
+                ),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class SuperadminUserListCreateAPIView(APIView):
+    """Superadmin-only: list or create Tenant Admin (owner) and Branch Staff logins."""
+
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request):
+        qs = UserProfile.objects.select_related("user", "tenant", "branch").all()
+        tenant_id = request.query_params.get("tenant_id")
+        role = request.query_params.get("role")
+        if tenant_id:
+            qs = qs.filter(tenant_id=tenant_id)
+        if role:
+            qs = qs.filter(role=role)
+        return Response([serialize_user_context(p.user) for p in qs])
+
+    def post(self, request):
+        serializer = SuperadminCreateUserSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        User = get_user_model()
+
+        with transaction.atomic():
+            user = User.objects.create_user(
+                username=data["username"],
+                email=data.get("email", ""),
+                password=data["password"],
+            )
+            UserProfile.objects.create(
+                user=user,
+                tenant=data["tenant"],
+                role=data["role"],
+                branch=data["branch"],
+            )
+
+        return Response(
+            {
+                "status": "created",
+                "user": serialize_user_context(user),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
 def index_view(request):
     return render(request, "index.html")
 
@@ -294,3 +515,7 @@ def shop_view(request):
 
 def owner_view(request):
     return render(request, "owner.html")
+
+
+def superadmin_view(request):
+    return render(request, "superadmin.html")

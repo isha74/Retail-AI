@@ -6,7 +6,6 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = BASE_DIR.parent
-FRONTEND_DIR = REPO_ROOT / "frontend"
 
 load_dotenv(BASE_DIR / ".env")
 load_dotenv(REPO_ROOT / ".env")
@@ -56,7 +55,7 @@ ROOT_URLCONF = "retail_project.urls"
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
-        "DIRS": [FRONTEND_DIR],
+        "DIRS": [],
         "APP_DIRS": True,
         "OPTIONS": {
             "context_processors": [
@@ -99,7 +98,6 @@ USE_I18N = True
 USE_TZ = True
 
 STATIC_URL = "/static/"
-STATICFILES_DIRS = [FRONTEND_DIR] if FRONTEND_DIR.exists() else []
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
