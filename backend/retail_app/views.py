@@ -4,7 +4,6 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.http import HttpResponse
-from django.shortcuts import render
 from rest_framework import generics, status
 from rest_framework.authtoken.models import Token
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -23,6 +22,7 @@ from retail_app.serializers import (
     SuperadminCreateBranchSerializer,
     SuperadminCreateUserSerializer,
     SuperadminRegisterFranchiseSerializer,
+    TenantUserUpdateSerializer,
     serialize_user_context,
 )
 from retail_app.services import analytics, chatbot, sheet_sync
@@ -89,37 +89,220 @@ class LogoutAPIView(APIView):
         return Response({"status": "logged_out"})
 
 
-class BranchListCreateAPIView(generics.ListCreateAPIView):
-    """List tenant branches for members; only Superadmin can register new shops."""
+def _create_branch_with_optional_staff(data: dict) -> tuple[Branch, object | None]:
+    """Create a Branch (and optional staff User + UserProfile) atomically."""
+    User = get_user_model()
+    with transaction.atomic():
+        branch = Branch.objects.create(
+            tenant=data["tenant"],
+            city=data["city"],
+            name=data["name"],
+            branch_code=data["branch_code"],
+        )
+        staff_user = None
+        staff_username = data.get("staff_username", "").strip()
+        if staff_username:
+            staff_user = User.objects.create_user(
+                username=staff_username,
+                email=data.get("staff_email", ""),
+                password=data["staff_password"],
+            )
+            UserProfile.objects.create(
+                user=staff_user,
+                tenant=data["tenant"],
+                role=UserProfile.ROLE_STAFF,
+                branch=branch,
+            )
+    return branch, staff_user
 
-    serializer_class = BranchSerializer
+
+class BranchListCreateAPIView(APIView):
+    """List visible branches (members) or create shops inside the Owner's tenant."""
 
     def get_permissions(self):
         if self.request.method == "POST":
-            return [IsSuperAdmin()]
+            return [IsTenantOwner()]
         return [IsTenantMember()]
 
-    def get_queryset(self):
-        user = self.request.user
+    def get(self, request):
+        user = request.user
         profile = get_profile(user)
         if profile:
             if profile.role == UserProfile.ROLE_STAFF:
-                return Branch.objects.filter(id=profile.branch_id)
-            return Branch.objects.filter(tenant=profile.tenant)
-        if user.is_superuser:
+                qs = Branch.objects.select_related("tenant").filter(id=profile.branch_id)
+            else:
+                qs = Branch.objects.select_related("tenant").filter(tenant=profile.tenant)
+        elif user.is_superuser:
             qs = Branch.objects.select_related("tenant").all()
-            tenant_id = self.request.query_params.get("tenant_id")
+            tenant_id = request.query_params.get("tenant_id")
             if tenant_id:
                 qs = qs.filter(tenant_id=tenant_id)
-            return qs
-        return Branch.objects.none()
+        else:
+            qs = Branch.objects.none()
 
-    def perform_create(self, serializer):
-        tenant_id = self.request.data.get("tenant_id") or self.request.data.get("tenant")
-        tenant = Tenant.objects.filter(id=tenant_id).first() if tenant_id else None
-        if tenant is None:
-            raise ValidationError({"tenant_id": "Superadmin must provide a valid tenant_id."})
-        serializer.save(tenant=tenant)
+        return Response(BranchSerializer(qs, many=True).data)
+
+    def post(self, request):
+        profile = get_profile(request.user)
+        forced_tenant = profile.tenant if profile else None
+        serializer = SuperadminCreateBranchSerializer(
+            data=request.data,
+            context={"tenant": forced_tenant},
+        )
+        serializer.is_valid(raise_exception=True)
+        branch, staff_user = _create_branch_with_optional_staff(serializer.validated_data)
+
+        return Response(
+            {
+                "id": branch.id,
+                "tenant": branch.tenant_id,
+                "tenant_name": branch.tenant.name,
+                "city": branch.city,
+                "name": branch.name,
+                "branch_code": branch.branch_code,
+                "staff_user": (
+                    {
+                        "id": staff_user.id,
+                        "username": staff_user.username,
+                        "role": UserProfile.ROLE_STAFF,
+                    }
+                    if staff_user
+                    else None
+                ),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class BranchDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
+    """Retrieve, update, or delete a shop scoped to the Tenant Owner."""
+
+    serializer_class = BranchSerializer
+    permission_classes = [IsTenantOwner]
+
+    def get_queryset(self):
+        qs = Branch.objects.select_related("tenant").all()
+        profile = get_profile(self.request.user)
+        if profile:
+            return qs.filter(tenant=profile.tenant)
+        if self.request.user.is_superuser:
+            return qs
+        return qs.none()
+
+
+class TenantUserListCreateAPIView(APIView):
+    """Allow Tenant Owner to list or create Staff & Extra Admins inside their own Tenant."""
+
+    permission_classes = [IsTenantOwner]
+
+    def get(self, request):
+        tenant = _resolve_tenant_for_owner(request)
+        qs = UserProfile.objects.select_related("user", "tenant", "branch").all()
+        if tenant is not None:
+            qs = qs.filter(tenant=tenant)
+
+        role = request.query_params.get("role")
+        branch_id = request.query_params.get("branch_id")
+        if role:
+            qs = qs.filter(role=role.strip())
+        if branch_id:
+            qs = qs.filter(branch_id=branch_id)
+        return Response([serialize_user_context(p.user) for p in qs])
+
+    def post(self, request):
+        profile = get_profile(request.user)
+        forced_tenant = profile.tenant if profile else None
+        serializer = SuperadminCreateUserSerializer(
+            data=request.data,
+            context={"tenant": forced_tenant},
+        )
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        User = get_user_model()
+
+        with transaction.atomic():
+            user = User.objects.create_user(
+                username=data["username"],
+                email=data.get("email", ""),
+                password=data["password"],
+            )
+            UserProfile.objects.create(
+                user=user,
+                tenant=data["tenant"],
+                role=data["role"],
+                branch=data["branch"],
+            )
+
+        return Response(
+            {
+                "status": "created",
+                "user": serialize_user_context(user),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class TenantUserDetailAPIView(APIView):
+    """Allow Tenant Owner to inspect, update, or remove a Staff/Admin inside their Tenant."""
+
+    permission_classes = [IsTenantOwner]
+
+    def _get_target_profile(self, request, pk: int) -> UserProfile | None:
+        qs = UserProfile.objects.select_related("user", "tenant", "branch")
+        caller_profile = get_profile(request.user)
+        if caller_profile:
+            qs = qs.filter(tenant=caller_profile.tenant)
+        return qs.filter(user_id=pk).first()
+
+    def get(self, request, pk: int):
+        target = self._get_target_profile(request, pk)
+        if not target:
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(serialize_user_context(target.user))
+
+    def patch(self, request, pk: int):
+        target = self._get_target_profile(request, pk)
+        if not target:
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        serializer = TenantUserUpdateSerializer(
+            data=request.data,
+            context={"profile": target},
+        )
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        if target.user_id == request.user.id:
+            if data.get("is_active") is False:
+                raise ValidationError({"is_active": "You cannot deactivate your own account."})
+            if data.get("role") == UserProfile.ROLE_STAFF:
+                raise ValidationError({"role": "You cannot demote your own owner account to staff."})
+
+        with transaction.atomic():
+            user = target.user
+            if "email" in data:
+                user.email = data["email"]
+            if "is_active" in data:
+                user.is_active = data["is_active"]
+            if "password" in data:
+                user.set_password(data["password"])
+            user.save()
+
+            if "role" in data:
+                target.role = data["role"]
+            target.branch = data["resolved_branch"]
+            target.save()
+
+        return Response({"status": "updated", "user": serialize_user_context(target.user)})
+
+    def delete(self, request, pk: int):
+        target = self._get_target_profile(request, pk)
+        if not target:
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        if target.user_id == request.user.id:
+            raise ValidationError({"detail": "You cannot delete your own account."})
+        target.user.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class SummaryAPIView(APIView):
@@ -180,15 +363,21 @@ class ShopSubmitAPIView(APIView):
                 raise ValidationError({"branch_id": "Valid branch_id is required."})
             tenant = branch.tenant
 
-        entry = BranchEntry.objects.create(
-            tenant=tenant,
-            branch=branch,
-            submitted_by=request.user,
-            cash_collection=data["cash_collection"],
-            online_collection=data["online_collection"],
-            num_employees=data["num_employees"],
-            customer_feedback=data.get("customer_feedback", ""),
-        )
+        entry_kwargs = {
+            "tenant": tenant,
+            "branch": branch,
+            "submitted_by": request.user,
+            "cash_collection": data["cash_collection"],
+            "online_collection": data["online_collection"],
+            "total_orders": data["total_orders"],
+            "num_employees": data["num_employees"],
+            "customer_rating": data["customer_rating"],
+            "customer_feedback": data.get("customer_feedback", ""),
+        }
+        if data.get("reported_at") is not None:
+            entry_kwargs["reported_at"] = data["reported_at"]
+
+        entry = BranchEntry.objects.create(**entry_kwargs)
 
         synced, sync_error = sheet_sync.sync_entry_to_sheet(entry)
         return Response(
@@ -412,38 +601,15 @@ class SuperadminBranchListCreateAPIView(APIView):
     def post(self, request):
         serializer = SuperadminCreateBranchSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        data = serializer.validated_data
-        User = get_user_model()
-
-        with transaction.atomic():
-            branch = Branch.objects.create(
-                tenant=data["tenant"],
-                city=data["city"],
-                name=data["name"],
-                branch_code=data["branch_code"],
-            )
-            staff_user = None
-            staff_username = data.get("staff_username", "").strip()
-            if staff_username:
-                staff_user = User.objects.create_user(
-                    username=staff_username,
-                    email=data.get("staff_email", ""),
-                    password=data["staff_password"],
-                )
-                UserProfile.objects.create(
-                    user=staff_user,
-                    tenant=data["tenant"],
-                    role=UserProfile.ROLE_STAFF,
-                    branch=branch,
-                )
+        branch, staff_user = _create_branch_with_optional_staff(serializer.validated_data)
 
         return Response(
             {
                 "status": "created",
                 "branch": {
                     "id": branch.id,
-                    "tenant_id": data["tenant"].id,
-                    "tenant_name": data["tenant"].name,
+                    "tenant_id": branch.tenant_id,
+                    "tenant_name": branch.tenant.name,
                     "city": branch.city,
                     "name": branch.name,
                     "branch_code": branch.branch_code,
@@ -503,19 +669,3 @@ class SuperadminUserListCreateAPIView(APIView):
             },
             status=status.HTTP_201_CREATED,
         )
-
-
-def index_view(request):
-    return render(request, "index.html")
-
-
-def shop_view(request):
-    return render(request, "shop.html")
-
-
-def owner_view(request):
-    return render(request, "owner.html")
-
-
-def superadmin_view(request):
-    return render(request, "superadmin.html")

@@ -47,8 +47,12 @@ def local_fallback_answer(question: str, df: pd.DataFrame, tenant_name: str = "Y
 
     wants_cash = "cash" in q_lower
     wants_online = any(k in q_lower for k in ("online", "upi", "digital", "card"))
+    wants_orders = any(k in q_lower for k in ("order", "bill", "invoice", "aov", "average order"))
+    wants_rating = any(k in q_lower for k in ("rating", "star", "score"))
     wants_employees = any(k in q_lower for k in ("employee", "staff", "worker", "people"))
-    wants_feedback = any(k in q_lower for k in ("feedback", "review", "comment", "customer"))
+    wants_feedback = any(k in q_lower for k in ("feedback", "review", "comment")) or (
+        "customer" in q_lower and not wants_rating
+    )
     wants_city_compare = any(k in q_lower for k in ("cit", "nagpur vs", "compare cit"))
     wants_compare = any(
         k in q_lower for k in ("compare", "highest", "top", "best", "ranking", "which branch", "all branch")
@@ -92,6 +96,16 @@ def local_fallback_answer(question: str, df: pd.DataFrame, tenant_name: str = "Y
                 f"**{label}** has a total online collection of **{summary['total_online_formatted']}** "
                 f"across {summary['entries']} {'entry' if summary['entries'] == 1 else 'entries'}."
             )
+        elif wants_orders and not (wants_cash or wants_online):
+            parts.append(
+                f"**{label}** recorded **{summary['total_orders']} orders** "
+                f"(average order value: **{summary['avg_order_value_formatted']}**)."
+            )
+        elif wants_rating and not (wants_cash or wants_online):
+            parts.append(
+                f"**{label}** has an average customer rating of **{summary['avg_rating']} / 5** "
+                f"across {summary['entries']} {'entry' if summary['entries'] == 1 else 'entries'}."
+            )
         elif wants_employees and not (wants_cash or wants_online):
             parts.append(
                 f"**{label}** reports **{summary['latest_employees']} employees** in its latest entry "
@@ -99,7 +113,7 @@ def local_fallback_answer(question: str, df: pd.DataFrame, tenant_name: str = "Y
             )
         elif wants_feedback and not (wants_cash or wants_online):
             fb_lines = [
-                f"- {item['branch_name']} ({item['branch_code']}, {item['date']}): \"{item['feedback'] or 'No feedback'}\""
+                f"- {item['branch_name']} ({item['branch_code']}, {item['date']}, {item['rating']}/5): \"{item['feedback'] or 'No feedback'}\""
                 for item in summary["feedbacks"]
             ]
             return f"Customer feedback for **{label}**:\n" + "\n".join(fb_lines)
@@ -109,6 +123,8 @@ def local_fallback_answer(question: str, df: pd.DataFrame, tenant_name: str = "Y
                 f"- **Cash Collection:** {summary['total_cash_formatted']}\n"
                 f"- **Online Collection:** {summary['total_online_formatted']}\n"
                 f"- **Total Collection:** {summary['total_collection_formatted']}\n"
+                f"- **Total Orders (AOV):** {summary['total_orders']} ({summary['avg_order_value_formatted']})\n"
+                f"- **Avg Customer Rating:** {summary['avg_rating']} / 5\n"
                 f"- **Avg Employees:** {summary['avg_employees']}"
             )
 
@@ -146,7 +162,7 @@ def local_fallback_answer(question: str, df: pd.DataFrame, tenant_name: str = "Y
     if wants_feedback:
         items = analytics.get_feedback_entries(df)
         lines = [
-            f"- **{item['city']} — {item['branch_name']}** ({item['date']}): \"{item['feedback'] or 'No feedback'}\""
+            f"- **{item['city']} — {item['branch_name']}** ({item['date']}, {item['rating']}/5): \"{item['feedback'] or 'No feedback'}\""
             for item in items[-10:]
         ]
         return f"Recent customer feedback for **{tenant_name}**:\n" + "\n".join(lines)
@@ -163,12 +179,30 @@ def local_fallback_answer(question: str, df: pd.DataFrame, tenant_name: str = "Y
             f"**{overall['total_online_formatted']}**."
         )
 
+    if wants_orders and not wants_cash and not wants_online:
+        return (
+            f"Across all **{overall['branch_count']} branches** of **{tenant_name}**, total orders are "
+            f"**{overall['total_orders']}** (average order value: **{overall['avg_order_value_formatted']}**)."
+        )
+    if wants_rating:
+        ranked = sorted(analytics.compare_branches(df), key=lambda b: b["avg_rating"], reverse=True)
+        lines = [
+            f"- **{b['city']} — {b['branch_name']} ({b['branch_code']})**: {b['avg_rating']} / 5"
+            for b in ranked
+        ]
+        return (
+            f"**{tenant_name}** overall average rating is **{overall['avg_rating']} / 5**.\n\n"
+            + "\n".join(lines)
+        )
+
     return (
         f"**{tenant_name}** overall summary ({overall['city_count']} cities, {overall['branch_count']} branches, {overall['total_entries']} entries):\n"
         f"- **Cities:** {', '.join(overall['cities'])}\n"
         f"- **Total Cash Collection:** {overall['total_cash_formatted']}\n"
         f"- **Total Online Collection:** {overall['total_online_formatted']}\n"
         f"- **Combined Revenue:** {overall['total_collection_formatted']}\n"
+        f"- **Total Orders (AOV):** {overall['total_orders']} ({overall['avg_order_value_formatted']})\n"
+        f"- **Avg Customer Rating:** {overall['avg_rating']} / 5\n"
         f"- **Average Employees per Report:** {overall['avg_employees']}"
     )
 

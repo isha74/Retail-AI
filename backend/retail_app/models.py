@@ -83,7 +83,9 @@ class BranchEntry(models.Model):
     reported_at = models.DateTimeField(default=timezone.now, db_index=True)
     cash_collection = models.DecimalField(max_digits=12, decimal_places=2)
     online_collection = models.DecimalField(max_digits=12, decimal_places=2)
+    total_orders = models.PositiveIntegerField(default=0)
     num_employees = models.PositiveIntegerField()
+    customer_rating = models.PositiveSmallIntegerField(default=5)
     customer_feedback = models.TextField(blank=True, default="")
     synced_to_sheet = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -105,6 +107,12 @@ class BranchEntry(models.Model):
     def total_collection(self) -> float:
         return float(self.cash_collection) + float(self.online_collection)
 
+    @property
+    def average_order_value(self) -> float:
+        if not self.total_orders:
+            return 0.0
+        return round(self.total_collection / int(self.total_orders), 2)
+
     def to_sheet_dict(self) -> dict:
         """Return dict matching sheet/table export columns."""
         return {
@@ -115,7 +123,9 @@ class BranchEntry(models.Model):
             "Branch Code": self.branch.branch_code,
             "Cash Collection (₹)": float(self.cash_collection),
             "Online Collection (₹)": float(self.online_collection),
+            "Total Orders": int(self.total_orders),
             "Number of Employees": int(self.num_employees),
+            "Customer Rating": int(self.customer_rating),
             "Customer Feedback": self.customer_feedback,
             "Submitted By": self.submitted_by.username if self.submitted_by else "",
         }

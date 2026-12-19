@@ -31,6 +31,7 @@ class BranchEntrySerializer(serializers.ModelSerializer):
     submitted_by_username = serializers.CharField(source="submitted_by.username", read_only=True)
     formatted_date = serializers.CharField(read_only=True)
     total_collection = serializers.FloatField(read_only=True)
+    average_order_value = serializers.FloatField(read_only=True)
 
     class Meta:
         model = BranchEntry
@@ -46,9 +47,12 @@ class BranchEntrySerializer(serializers.ModelSerializer):
             "branch_code",
             "cash_collection",
             "online_collection",
+            "total_orders",
             "num_employees",
+            "customer_rating",
             "customer_feedback",
             "total_collection",
+            "average_order_value",
             "submitted_by_username",
             "synced_to_sheet",
             "created_at",
@@ -57,17 +61,23 @@ class BranchEntrySerializer(serializers.ModelSerializer):
 
 
 class ShopSubmitSerializer(serializers.ModelSerializer):
-    """Validates daily shop submissions; branch_id is optional for staff (uses assigned branch)."""
+    """Validates daily shop submissions; reported_at defaults to current datetime."""
 
     branch_id = serializers.IntegerField(required=False, allow_null=True)
+    reported_at = serializers.DateTimeField(required=False)
+    total_orders = serializers.IntegerField(min_value=0, max_value=100000)
+    customer_rating = serializers.IntegerField(min_value=1, max_value=5)
 
     class Meta:
         model = BranchEntry
         fields = [
             "branch_id",
+            "reported_at",
             "cash_collection",
             "online_collection",
+            "total_orders",
             "num_employees",
+            "customer_rating",
             "customer_feedback",
         ]
 

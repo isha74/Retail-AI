@@ -1,4 +1,4 @@
-"""Multi-tenant RBAC tests for retail_app (Owner/Tenant Admin vs Branch Staff)."""
+"""Multi-tenant RBAC tests for pure-backend retail_app API."""
 
 import tempfile
 from pathlib import Path
@@ -39,8 +39,6 @@ class MultiTenantRBACTests(TestCase):
         self.assertEqual(dominos_user["tenant"]["name"], "Domino's")
 
         with override_settings(GEMINI_API_KEY=""):
-            # Domino's Nagpur branches: 12500 + 4500 + 9800 + 11200 + 8400 + 6100 = 52,500
-            # Must NOT include Burger Hub's 99,999 in Nagpur!
             dom_chat = self.client.post(
                 "/api/chat/",
                 {"question": "Nagpur cash collection?"},
@@ -53,7 +51,6 @@ class MultiTenantRBACTests(TestCase):
             self.assertIn("₹52,500", dom_chat.data["answer"])
             self.assertNotIn("99,999", dom_chat.data["answer"])
 
-            # Burger Hub owner sees only Burger Hub's Nagpur entry
             bh_chat = self.client.post(
                 "/api/chat/",
                 {"question": "Nagpur cash collection?"},
@@ -70,41 +67,45 @@ class MultiTenantRBACTests(TestCase):
         self.assertEqual(staff_user["role"], "staff")
         self.assertEqual(staff_user["branch"]["branch_code"], "NGP-01")
 
-        # Staff cannot access Owner-only endpoints
-        self.assertEqual(
-            self.client.post(
-                "/api/chat/",
-                {"question": "Nagpur cash?"},
-                format="json",
-                HTTP_AUTHORIZATION=f"Token {staff_token}",
-            ).status_code,
-            status.HTTP_403_FORBIDDEN,
-        )
-        self.assertEqual(
-            self.client.get(
-                "/api/summary/",
-                HTTP_AUTHORIZATION=f"Token {staff_token}",
-            ).status_code,
-            status.HTTP_403_FORBIDDEN,
-        )
-        self.assertEqual(
-            self.client.get(
-                "/api/export/excel/",
-                HTTP_AUTHORIZATION=f"Token {staff_token}",
-            ).status_code,
-            status.HTTP_403_FORBIDDEN,
-        )
+        # Staff cannot access Owner-only endpoints (chat, summary, export, branch creation, user creation)
+        for method, url, payload in (
+            ("post", "/api/chat/", {"question": "Nagpur cash?"}),
+            ("get", "/api/summary/", None),
+            ("get", "/api/export/excel/", None),
+            ("post", "/api/branches/", {"city": "Nagpur", "name": "Test", "branch_code": "TST-1"}),
+            ("post", "/api/users/", {"role": "staff", "username": "x", "password": "Password@1"}),
+        ):
+            fn = getattr(self.client, method)
+            resp = fn(url, payload, format="json", HTTP_AUTHORIZATION=f"Token {staff_token}")
+            self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
 
         # Even if staff passes a Pune branch_id, server forces their assigned Sitabuldi branch
         pune_branch = Branch.objects.get(branch_code="PUN-01")
         with override_settings(DATA_MODE="local_excel", LOCAL_EXCEL_PATH=self.excel_path):
+            # Rating outside 1..5 is rejected
+            bad_rating = self.client.post(
+                "/api/submit/",
+                {
+                    "cash_collection": 2500,
+                    "online_collection": 8000,
+                    "total_orders": 30,
+                    "num_employees": 19,
+                    "customer_rating": 6,
+                },
+                format="json",
+                HTTP_AUTHORIZATION=f"Token {staff_token}",
+            )
+            self.assertEqual(bad_rating.status_code, status.HTTP_400_BAD_REQUEST)
+
             submit = self.client.post(
                 "/api/submit/",
                 {
                     "branch_id": pune_branch.id,
                     "cash_collection": 2500,
                     "online_collection": 8000,
+                    "total_orders": 40,
                     "num_employees": 19,
+                    "customer_rating": 5,
                     "customer_feedback": "Fresh crust",
                 },
                 format="json",
@@ -113,9 +114,11 @@ class MultiTenantRBACTests(TestCase):
             self.assertEqual(submit.status_code, status.HTTP_201_CREATED)
             self.assertEqual(submit.data["record"]["Branch Code"], "NGP-01")
             self.assertEqual(submit.data["record"]["City"], "Nagpur")
+            self.assertEqual(submit.data["record"]["Total Orders"], 40)
+            self.assertEqual(submit.data["record"]["Customer Rating"], 5)
+            self.assertTrue(bool(submit.data["record"]["Date"]))
             self.assertTrue(self.excel_path.exists())
 
-        # Staff entries list only shows Sitabuldi (2 seeded + 1 submitted = 3)
         staff_entries = self.client.get(
             "/api/entries/",
             HTTP_AUTHORIZATION=f"Token {staff_token}",
@@ -123,7 +126,6 @@ class MultiTenantRBACTests(TestCase):
         self.assertEqual(staff_entries.status_code, status.HTTP_200_OK)
         self.assertEqual(len(staff_entries.data), 3)
 
-        # Domino's owner sees updated Nagpur cash (52500 + 2500 = 55000)
         dominos_token, _ = self._login("dominos_owner", "Owner@123")
         with override_settings(GEMINI_API_KEY=""):
             chat_after = self.client.post(
@@ -134,14 +136,14 @@ class MultiTenantRBACTests(TestCase):
             )
             self.assertIn("₹55,000", chat_after.data["answer"])
 
-    def test_superadmin_only_registration_cross_tenant_block_and_export(self):
+    def test_superadmin_creates_tenant_then_owner_creates_shops_staff_and_extra_admin(self):
         User = get_user_model()
         User.objects.create_superuser("super_admin", "sa@example.com", "SuperPass@123")
 
         dominos_token, _ = self._login("dominos_owner", "Owner@123")
         staff_token, _ = self._login("nagpur_staff", "Staff@123")
 
-        # Non-superusers (Owner, Staff, Anonymous) CANNOT register franchises, shops, or users
+        # Non-superadmins cannot register a brand/tenant
         for bad_headers in (
             {},
             {"HTTP_AUTHORIZATION": f"Token {dominos_token}"},
@@ -160,17 +162,8 @@ class MultiTenantRBACTests(TestCase):
                 ).status_code,
                 (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN),
             )
-            self.assertIn(
-                self.client.post(
-                    "/api/branches/",
-                    {"city": "Nagpur", "name": "Wardha Road", "branch_code": "NGP-06"},
-                    format="json",
-                    **bad_headers,
-                ).status_code,
-                (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN),
-            )
 
-        # Superadmin registers a new Franchise (KFC) + its Owner + initial shops
+        # 1. Superadmin creates 1 Franchise (KFC) + its Tenant Admin username/password
         sa_token, sa_user = self._login("super_admin", "SuperPass@123")
         self.assertTrue(sa_user["is_superuser"])
 
@@ -181,9 +174,6 @@ class MultiTenantRBACTests(TestCase):
                 "admin_username": "kfc_owner",
                 "admin_password": "KfcOwner@123",
                 "admin_email": "owner@kfc.demo",
-                "branches": [
-                    {"city": "Nagpur", "name": "Dharampeth", "branch_code": "KFC-NGP-01"},
-                ],
             },
             format="json",
             HTTP_AUTHORIZATION=f"Token {sa_token}",
@@ -191,42 +181,91 @@ class MultiTenantRBACTests(TestCase):
         self.assertEqual(reg_resp.status_code, status.HTTP_201_CREATED)
         kfc_id = reg_resp.data["tenant"]["id"]
 
-        # Superadmin adds another shop + staff login to KFC
-        shop_resp = self.client.post(
-            "/api/superadmin/branches/",
+        # 2. Tenant Admin (kfc_owner) logs in and creates multiple shops (2, 3, 4...) in KFC
+        kfc_owner_token, _ = self._login("kfc_owner", "KfcOwner@123")
+
+        shop1 = self.client.post(
+            "/api/branches/",
             {
-                "tenant_id": kfc_id,
-                "city": "Pune",
-                "name": "FC Road",
-                "branch_code": "KFC-PUN-01",
-                "staff_username": "kfc_pune_staff",
+                "city": "Nagpur",
+                "name": "Dharampeth",
+                "branch_code": "KFC-NGP-01",
+                "staff_username": "kfc_ngp_staff",
                 "staff_password": "KfcStaff@123",
             },
             format="json",
-            HTTP_AUTHORIZATION=f"Token {sa_token}",
+            HTTP_AUTHORIZATION=f"Token {kfc_owner_token}",
         )
-        self.assertEqual(shop_resp.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(shop_resp.data["staff_user"]["username"], "kfc_pune_staff")
-        kfc_branch_id = shop_resp.data["branch"]["id"]
+        self.assertEqual(shop1.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(shop1.data["tenant_name"], "KFC")
+        self.assertEqual(shop1.data["staff_user"]["username"], "kfc_ngp_staff")
 
-        # Superadmin creates an extra staff user and /superadmin page loads
-        self.assertEqual(self.client.get("/superadmin").status_code, 200)
-        extra_user = self.client.post(
-            "/api/superadmin/users/",
+        shop2 = self.client.post(
+            "/api/branches/",
+            {"city": "Pune", "name": "FC Road", "branch_code": "KFC-PUN-01"},
+            format="json",
+            HTTP_AUTHORIZATION=f"Token {kfc_owner_token}",
+        )
+        self.assertEqual(shop2.status_code, status.HTTP_201_CREATED)
+        shop2_id = shop2.data["id"]
+
+        # 3. Tenant Admin creates Staff AND an Extra Admin inside KFC
+        pune_staff = self.client.post(
+            "/api/users/",
             {
-                "tenant_id": kfc_id,
                 "role": "staff",
-                "branch_id": kfc_branch_id,
-                "username": "kfc_pune_staff2",
+                "branch_id": shop2_id,
+                "username": "kfc_pune_staff",
                 "password": "KfcStaff@123",
             },
             format="json",
-            HTTP_AUTHORIZATION=f"Token {sa_token}",
+            HTTP_AUTHORIZATION=f"Token {kfc_owner_token}",
         )
-        self.assertEqual(extra_user.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(extra_user.data["user"]["role"], "staff")
+        self.assertEqual(pune_staff.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(pune_staff.data["user"]["tenant"]["id"], kfc_id)
 
-        # Newly created KFC staff submits data & KFC owner chats on only KFC data
+        extra_admin = self.client.post(
+            "/api/users/",
+            {
+                "role": "owner",
+                "username": "kfc_helper_admin",
+                "password": "KfcHelper@123",
+                "email": "helper@kfc.demo",
+            },
+            format="json",
+            HTTP_AUTHORIZATION=f"Token {kfc_owner_token}",
+        )
+        self.assertEqual(extra_admin.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(extra_admin.data["user"]["role"], "owner")
+
+        # Even if kfc_owner passes Domino's tenant_id, backend ignores it and stays in KFC
+        dominos_tenant = Tenant.objects.get(code="dominos")
+        dominos_branch = Branch.objects.filter(tenant=dominos_tenant).first()
+        cross_staff = self.client.post(
+            "/api/users/",
+            {
+                "tenant_id": dominos_tenant.id,
+                "role": "staff",
+                "branch_id": dominos_branch.id,
+                "username": "hijack_staff",
+                "password": "Password@123",
+            },
+            format="json",
+            HTTP_AUTHORIZATION=f"Token {kfc_owner_token}",
+        )
+        self.assertEqual(cross_staff.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. Extra Admin logs in and creates a 3rd KFC shop!
+        helper_token, _ = self._login("kfc_helper_admin", "KfcHelper@123")
+        shop3 = self.client.post(
+            "/api/branches/",
+            {"city": "Chandrapur", "name": "Civil Lines", "branch_code": "KFC-CHP-01"},
+            format="json",
+            HTTP_AUTHORIZATION=f"Token {helper_token}",
+        )
+        self.assertEqual(shop3.status_code, status.HTTP_201_CREATED)
+
+        # 5. Staff submits data, and Extra Admin can chat on KFC data
         kfc_staff_token, _ = self._login("kfc_pune_staff", "KfcStaff@123")
         with override_settings(DATA_MODE="local_excel", LOCAL_EXCEL_PATH=self.excel_path):
             kfc_submit = self.client.post(
@@ -234,7 +273,9 @@ class MultiTenantRBACTests(TestCase):
                 {
                     "cash_collection": 7700,
                     "online_collection": 12300,
+                    "total_orders": 50,
                     "num_employees": 14,
+                    "customer_rating": 4,
                     "customer_feedback": "Crispy chicken",
                 },
                 format="json",
@@ -243,19 +284,46 @@ class MultiTenantRBACTests(TestCase):
             self.assertEqual(kfc_submit.status_code, status.HTTP_201_CREATED)
             self.assertEqual(kfc_submit.data["record"]["Tenant"], "KFC")
 
-        kfc_owner_token, _ = self._login("kfc_owner", "KfcOwner@123")
         with override_settings(GEMINI_API_KEY=""):
             kfc_chat = self.client.post(
                 "/api/chat/",
                 {"question": "Pune cash collection?"},
                 format="json",
-                HTTP_AUTHORIZATION=f"Token {kfc_owner_token}",
+                HTTP_AUTHORIZATION=f"Token {helper_token}",
             )
             self.assertEqual(kfc_chat.status_code, status.HTTP_200_OK)
             self.assertIn("₹7,700", kfc_chat.data["answer"])
             self.assertEqual(kfc_chat.data["row_count"], 1)
 
-        # Cross-tenant entry lookup must return 404 for Domino's owner
+            kfc_orders_chat = self.client.post(
+                "/api/chat/",
+                {"question": "Pune total orders?"},
+                format="json",
+                HTTP_AUTHORIZATION=f"Token {helper_token}",
+            )
+            self.assertEqual(kfc_orders_chat.status_code, status.HTTP_200_OK)
+            self.assertIn("50 orders", kfc_orders_chat.data["answer"])
+
+            kfc_rating_chat = self.client.post(
+                "/api/chat/",
+                {"question": "What is the customer rating?"},
+                format="json",
+                HTTP_AUTHORIZATION=f"Token {helper_token}",
+            )
+            self.assertEqual(kfc_rating_chat.status_code, status.HTTP_200_OK)
+            self.assertIn("4.0 / 5", kfc_rating_chat.data["answer"])
+
+        # 6. Owner updates a team member & checks cross-tenant isolation
+        pune_staff_id = pune_staff.data["user"]["id"]
+        patch_user = self.client.patch(
+            f"/api/users/{pune_staff_id}/",
+            {"email": "updated_pune@kfc.demo"},
+            format="json",
+            HTTP_AUTHORIZATION=f"Token {kfc_owner_token}",
+        )
+        self.assertEqual(patch_user.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_user.data["user"]["email"], "updated_pune@kfc.demo")
+
         burger_tenant = Tenant.objects.get(code="burgerhub")
         burger_entry = BranchEntry.objects.filter(tenant=burger_tenant).first()
         cross_resp = self.client.get(

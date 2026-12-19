@@ -104,6 +104,10 @@ def get_overall_summary(df: pd.DataFrame) -> dict[str, Any]:
             "total_online_formatted": _format_inr(0),
             "total_collection": 0.0,
             "total_collection_formatted": _format_inr(0),
+            "total_orders": 0,
+            "avg_order_value": 0.0,
+            "avg_order_value_formatted": _format_inr(0),
+            "avg_rating": 0.0,
             "avg_employees": 0.0,
             "latest_date": None,
         }
@@ -111,6 +115,9 @@ def get_overall_summary(df: pd.DataFrame) -> dict[str, Any]:
     total_cash = float(df["Cash Collection (₹)"].sum())
     total_online = float(df["Online Collection (₹)"].sum())
     total_collection = total_cash + total_online
+    total_orders = int(df["Total Orders"].sum())
+    aov = round(total_collection / total_orders, 2) if total_orders else 0.0
+    avg_rating = round(float(df["Customer Rating"].mean()), 2)
     parsed_dates = _parse_dates(df["Date"])
     latest_dt = parsed_dates.max()
     latest_date = latest_dt.strftime("%d/%m/%Y %H:%M:%S") if pd.notna(latest_dt) else df["Date"].iloc[-1]
@@ -127,6 +134,10 @@ def get_overall_summary(df: pd.DataFrame) -> dict[str, Any]:
         "total_online_formatted": _format_inr(total_online),
         "total_collection": total_collection,
         "total_collection_formatted": _format_inr(total_collection),
+        "total_orders": total_orders,
+        "avg_order_value": aov,
+        "avg_order_value_formatted": _format_inr(aov),
+        "avg_rating": avg_rating,
         "avg_employees": round(float(df["Number of Employees"].mean()), 1),
         "latest_date": latest_date,
     }
@@ -160,11 +171,16 @@ def get_scope_summary(
     total_cash = float(subset["Cash Collection (₹)"].sum())
     total_online = float(subset["Online Collection (₹)"].sum())
     total_collection = total_cash + total_online
+    total_orders = int(subset["Total Orders"].sum())
+    aov = round(total_collection / total_orders, 2) if total_orders else 0.0
+    avg_rating = round(float(subset["Customer Rating"].mean()), 2)
 
     by_branch = []
     for bcode, grp in subset.groupby("Branch Code", sort=False):
         c = float(grp["Cash Collection (₹)"].sum())
         o = float(grp["Online Collection (₹)"].sum())
+        b_orders = int(grp["Total Orders"].sum())
+        b_aov = round((c + o) / b_orders, 2) if b_orders else 0.0
         by_branch.append(
             {
                 "city": grp["City"].iloc[0],
@@ -177,6 +193,9 @@ def get_scope_summary(
                 "online_formatted": _format_inr(o),
                 "total": c + o,
                 "total_formatted": _format_inr(c + o),
+                "total_orders": b_orders,
+                "avg_order_value_formatted": _format_inr(b_aov),
+                "avg_rating": round(float(grp["Customer Rating"].mean()), 2),
                 "latest_employees": int(grp["Number of Employees"].iloc[-1]),
             }
         )
@@ -194,6 +213,10 @@ def get_scope_summary(
         "total_online_formatted": _format_inr(total_online),
         "total_collection": total_collection,
         "total_collection_formatted": _format_inr(total_collection),
+        "total_orders": total_orders,
+        "avg_order_value": aov,
+        "avg_order_value_formatted": _format_inr(aov),
+        "avg_rating": avg_rating,
         "avg_employees": round(float(subset["Number of Employees"].mean()), 1),
         "latest_employees": int(subset["Number of Employees"].iloc[-1]),
         "breakdown_by_branch": by_branch,
@@ -203,6 +226,7 @@ def get_scope_summary(
                 "city": row["City"],
                 "branch_name": row["Branch Name"],
                 "branch_code": row["Branch Code"],
+                "rating": int(row["Customer Rating"]),
                 "feedback": row["Customer Feedback"],
             }
             for _, row in subset.iterrows()
@@ -222,6 +246,7 @@ def compare_cities(df: pd.DataFrame) -> list[dict[str, Any]]:
         cash = float(grp["Cash Collection (₹)"].sum())
         online = float(grp["Online Collection (₹)"].sum())
         total = cash + online
+        orders = int(grp["Total Orders"].sum())
         results.append(
             {
                 "city": grp["City"].iloc[0],
@@ -233,6 +258,8 @@ def compare_cities(df: pd.DataFrame) -> list[dict[str, Any]]:
                 "total_online_formatted": _format_inr(online),
                 "total_collection": total,
                 "total_collection_formatted": _format_inr(total),
+                "total_orders": orders,
+                "avg_rating": round(float(grp["Customer Rating"].mean()), 2),
             }
         )
 
@@ -251,6 +278,7 @@ def compare_branches(df: pd.DataFrame, city: str | None = None) -> list[dict[str
         cash = float(grp["Cash Collection (₹)"].sum())
         online = float(grp["Online Collection (₹)"].sum())
         total = cash + online
+        orders = int(grp["Total Orders"].sum())
         results.append(
             {
                 "city": grp["City"].iloc[0],
@@ -263,6 +291,8 @@ def compare_branches(df: pd.DataFrame, city: str | None = None) -> list[dict[str
                 "total_online_formatted": _format_inr(online),
                 "total_collection": total,
                 "total_collection_formatted": _format_inr(total),
+                "total_orders": orders,
+                "avg_rating": round(float(grp["Customer Rating"].mean()), 2),
                 "avg_employees": round(float(grp["Number of Employees"].mean()), 1),
             }
         )
@@ -284,6 +314,7 @@ def get_feedback_entries(
             "city": row["City"],
             "branch_name": row["Branch Name"],
             "branch_code": row["Branch Code"],
+            "rating": int(row["Customer Rating"]),
             "feedback": row["Customer Feedback"],
         }
         for _, row in subset.iterrows()

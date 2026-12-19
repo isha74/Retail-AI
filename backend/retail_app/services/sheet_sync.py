@@ -19,7 +19,9 @@ COLUMNS = [
     "Branch Code",
     "Cash Collection (₹)",
     "Online Collection (₹)",
+    "Total Orders",
     "Number of Employees",
+    "Customer Rating",
     "Customer Feedback",
     "Submitted By",
 ]
@@ -60,15 +62,15 @@ def seed_sample_entries() -> dict[str, int]:
     burger_hub = Tenant.objects.create(name="Burger Hub", code="burgerhub")
 
     dominos_branches_spec = [
-        ("Nagpur", "Sitabuldi", "NGP-01", 12500, 48000, 18, "Fast delivery and hot pizza"),
-        ("Nagpur", "Dharampeth", "NGP-02", 9800, 52000, 20, "Great dine-in ambience"),
-        ("Nagpur", "Sadar", "NGP-03", 11200, 41500, 16, "Good weekend rush handling"),
-        ("Nagpur", "Manish Nagar", "NGP-04", 8400, 36000, 15, "Needs faster billing"),
-        ("Nagpur", "Hingna", "NGP-05", 6100, 22500, 12, "Good student crowd"),
-        ("Chandrapur", "Civil Lines", "CHP-01", 8500, 25000, 15, "ALL GOOD"),
-        ("Chandrapur", "Tukum", "CHP-02", 7200, 19400, 14, "Very polite staff"),
-        ("Pune", "Koregaon Park", "PUN-01", 19500, 88000, 26, "Excellent online order volume"),
-        ("Pune", "Hinjewadi", "PUN-02", 16200, 94500, 24, "Peak IT park lunch rush"),
+        ("Nagpur", "Sitabuldi", "NGP-01", 12500, 48000, 145, 18, 5, "Fast delivery and hot pizza"),
+        ("Nagpur", "Dharampeth", "NGP-02", 9800, 52000, 132, 20, 4, "Great dine-in ambience"),
+        ("Nagpur", "Sadar", "NGP-03", 11200, 41500, 118, 16, 4, "Good weekend rush handling"),
+        ("Nagpur", "Manish Nagar", "NGP-04", 8400, 36000, 96, 15, 3, "Needs faster billing"),
+        ("Nagpur", "Hingna", "NGP-05", 6100, 22500, 74, 12, 4, "Good student crowd"),
+        ("Chandrapur", "Civil Lines", "CHP-01", 8500, 25000, 82, 15, 5, "ALL GOOD"),
+        ("Chandrapur", "Tukum", "CHP-02", 7200, 19400, 65, 14, 4, "Very polite staff"),
+        ("Pune", "Koregaon Park", "PUN-01", 19500, 88000, 210, 26, 5, "Excellent online order volume"),
+        ("Pune", "Hinjewadi", "PUN-02", 16200, 94500, 225, 24, 5, "Peak IT park lunch rush"),
     ]
 
     branches = {}
@@ -114,7 +116,7 @@ def seed_sample_entries() -> dict[str, int]:
 
     base_dt = timezone.make_aware(datetime(2026, 5, 1, 18, 30, 0), tz)
     entries_created = 0
-    for idx, (_city, _bname, bcode, cash, online, emp, fb) in enumerate(dominos_branches_spec):
+    for idx, (_city, _bname, bcode, cash, online, orders, emp, rating, fb) in enumerate(dominos_branches_spec):
         submitter = pune_staff if bcode.startswith("PUN") else nagpur_staff
         BranchEntry.objects.create(
             tenant=dominos,
@@ -123,7 +125,9 @@ def seed_sample_entries() -> dict[str, int]:
             reported_at=base_dt.replace(hour=10 + (idx % 10)),
             cash_collection=cash,
             online_collection=online,
+            total_orders=orders,
             num_employees=emp,
+            customer_rating=rating,
             customer_feedback=fb,
         )
         entries_created += 1
@@ -136,7 +140,9 @@ def seed_sample_entries() -> dict[str, int]:
         reported_at=base_dt.replace(day=2, hour=21),
         cash_collection=4500,
         online_collection=15000,
+        total_orders=55,
         num_employees=19,
+        customer_rating=4,
         customer_feedback="Good evening rush",
     )
     entries_created += 1
@@ -149,7 +155,9 @@ def seed_sample_entries() -> dict[str, int]:
         reported_at=base_dt,
         cash_collection=99999,
         online_collection=50000,
+        total_orders=320,
         num_employees=10,
+        customer_rating=5,
         customer_feedback="Burger Hub exclusive row",
     )
     entries_created += 1

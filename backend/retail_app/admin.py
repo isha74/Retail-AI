@@ -33,7 +33,9 @@ class BranchEntryAdmin(admin.ModelAdmin):
         "branch",
         "cash_collection",
         "online_collection",
+        "total_orders",
         "num_employees",
+        "customer_rating",
         "submitted_by",
         "synced_to_sheet",
     )
